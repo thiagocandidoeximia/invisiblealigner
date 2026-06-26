@@ -1,0 +1,126 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-invisalign}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-invisalign}
+      POSTGRES_DB: ${POSTGRES_DB:-invisalign}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    # Bound to localhost only: the app reaches it over the internal Docker
+    # network. Reachable from your machine via SSH tunnel for debugging, but
+    # never exposed to the public internet.
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-invisalign}"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  minio:
+    image: minio/minio:latest
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    volumes:
+      - minio-data:/data
+    # Localhost only. The app talks to MinIO over the internal Docker network;
+    # the browser never hits it directly (image reads go through the app's
+    # auth-checked proxy route). Access the admin console via SSH tunnel:
+    #   ssh -L 9001:localhost:9001 ubuntu@<vm-ip>  →  http://localhost:9001
+    ports:
+      - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # One-shot job: creates the bucket on first start. Idempotent.
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      S3_BUCKET: ${S3_BUCKET:-invisalign}
+    entrypoint: >
+      sh -c '
+        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD" &&
+        mc mb --ignore-existing local/"$$S3_BUCKET" &&
+        echo "bucket $$S3_BUCKET ready"
+      '
+
+  web:
+    image: invisalign-web:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      # DB
+      DATABASE_URL: postgres://${POSTGRES_USER:-invisalign}:${POSTGRES_PASSWORD:-invisalign}@postgres:5432/${POSTGRES_DB:-invisalign}
+      # Auth
+      AUTH_SECRET: ${AUTH_SECRET:?set AUTH_SECRET in .env}
+      AUTH_TRUST_HOST: "true"
+      # OpenAI
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?set OPENAI_API_KEY in .env}
+      # S3 (MinIO)
+      S3_ENDPOINT: http://minio:9000
+      S3_BUCKET: ${S3_BUCKET:-invisalign}
+      S3_REGION: us-east-1
+      S3_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minioadmin}
+      S3_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      # Cron in-process (only enable on one replica)
+      RUN_CRON: "true"
+      PURGE_CRON: "0 3 * * *"
+      # Migrations on container start (set to false after the first one if you prefer)
+      RUN_MIGRATIONS: "true"
+      # Seed admin on first start (set both vars in .env then RUN_SEED=true)
+      RUN_SEED: ${RUN_SEED:-false}
+      SEED_ADMIN_EMAIL: ${SEED_ADMIN_EMAIL:-}
+      SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:-}
+      # Optional observability + rate-limit
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      NEXT_PUBLIC_SENTRY_DSN: ${NEXT_PUBLIC_SENTRY_DSN:-}
+      UPSTASH_REDIS_REST_URL: ${UPSTASH_REDIS_REST_URL:-}
+      UPSTASH_REDIS_REST_TOKEN: ${UPSTASH_REDIS_REST_TOKEN:-}
+    # No public port: Caddy proxies to web:3000 over the internal network.
+    # Bound to localhost only for direct debugging on the VM.
+    ports:
+      - "127.0.0.1:${APP_PORT:-3000}:3000"
+
+  # Reverse proxy — the only service exposed to the public internet.
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - web
+    ports:
+      - "80:80"
+      # Uncomment once you have a domain (and open 443 in the AWS security group):
+      # - "443:443"
+    volumes:
+      - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  postgres-data:
+  minio-data:
+  caddy-data:
+  caddy-config:

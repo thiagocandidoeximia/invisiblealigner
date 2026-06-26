@@ -1,0 +1,33 @@
+# Caddy reverse proxy.
+#
+# CURRENT: plain HTTP on port 80, since the VM only has a public IP
+# (100.29.189.130) and no domain yet. Caddy can't issue a real TLS cert
+# without a domain, so we serve HTTP for now.
+#
+# All traffic enters here and is proxied to the Next.js app over the
+# internal Docker network (web:3000). Postgres and MinIO are NOT exposed
+# publicly — the app reaches them privately.
+:80 {
+	reverse_proxy web:3000
+
+	# Allow large image uploads (default Caddy has no body limit, but be explicit).
+	request_body {
+		max_size 50MB
+	}
+
+	encode gzip
+}
+
+# ----------------------------------------------------------------------------
+# WHEN YOU HAVE A DOMAIN: delete the `:80 { ... }` block above and uncomment
+# this one. Point the domain's DNS A record at the VM IP, open port 443 in the
+# compose file + AWS security group, and Caddy gets a free Let's Encrypt cert
+# automatically — zero extra config.
+#
+# seu-dominio.com.br {
+# 	reverse_proxy web:3000
+# 	request_body {
+# 		max_size 50MB
+# 	}
+# 	encode gzip
+# }
